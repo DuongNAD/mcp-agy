@@ -53,6 +53,7 @@ from mcp_agy.core.test_runner import MultiEcosystemTestRunner, execute_workspace
 from mcp_agy.utils.logger import configure_logging, get_logger
 from mcp_agy.utils.workspace import (
     WorkspaceError,
+    WorkspaceLockTimeoutError,
     WorkspaceNotFoundError,
     get_workspace_lock_manager,
     validate_workspace_path,
@@ -61,6 +62,12 @@ from mcp_agy.utils.workspace import (
 logger = get_logger("mcp_agy.server")
 
 SERVER_NAME = "mcp-agy"
+
+# How long agy_run_tests waits for a workspace another run holds before answering 'busy'. Long
+# enough to ride out a neighbouring call, far too short to outlast a job: a write job holds the
+# workspace for its whole run, and a call left waiting on it dies at the client's timeout instead.
+TEST_LOCK_WAIT_SECONDS = 5.0
+
 SERVER_INSTRUCTIONS = (
     "Google Antigravity (AGY) is your coding subagent: you plan and review, it edits files and runs "
     "commands. Loop:\n"
@@ -73,6 +80,7 @@ SERVER_INSTRUCTIONS = (
     "until status is 'idle'; 'running' only means nothing finished yet.\n"
     "4. Verify each report with agy_get_diff and agy_run_tests before accepting; send a corrective "
     "task if needed.\n"
+    "Use gemini-4-argon-medium for long or hard tasks, gemini-3.8-flash-high for quick ones.\n"
     "agy_execute_task / agy_chat block until AGY is done - only for work under ~30s. A finished job "
     "may also arrive as a <channel> event carrying its job_id: collect it with agy_wait."
 )
@@ -109,6 +117,9 @@ CHECKS / BLOCKERS, parsed into `result.report`.
 - In Claude Code with channels on for this server, a job nobody collected also arrives on its own
   as a <channel> event - then call agy_wait(job_ids=[...]) for the full result.
 - Clients with a background shell can instead wait on the job's `done_marker_path` file.
+- While a write job runs, agy_get_diff shows its work so far (workspace_busy=true) and
+  agy_run_tests answers 'busy' without running anything.
+- A result with status 'timeout' ran out of time: its work is on disk and its response is partial.
 
 ## 5. Verify, then decide
 Never accept a report on its word: agy_get_diff shows what actually changed, agy_run_tests
@@ -313,7 +324,7 @@ def create_mcp_server(
         model: Annotated[
             str,
             Field(
-                description="Model id, e.g. 'gemini-3.8-flash-high'. Empty uses MCP_AGY_MODEL. List: `agy models`.",
+                description="Model id: 'gemini-4-argon-medium' for long or hard work, 'gemini-3.8-flash-high' for quick tasks. Empty uses MCP_AGY_MODEL. List: `agy models`.",
             ),
         ] = "",
         effort: Annotated[
@@ -407,7 +418,7 @@ def create_mcp_server(
 
     @server.tool(
         name="agy_chat",
-        description="Ask AGY a read-only question about a codebase or a design. It never edits files.\n\nArchitect Guidance:\n- Pass workspace_path so AGY can read the code.\n- Pass conversation_id to continue an earlier thread.\n- Use model='gemini-3.1-pro-high' for hard design questions.",
+        description="Ask AGY a read-only question about a codebase or a design. It never edits files.\n\nArchitect Guidance:\n- Pass workspace_path so AGY can read the code.\n- Pass conversation_id to continue an earlier thread.\n- Use model='gemini-4-argon-high' for hard design questions.",
     )
     async def agy_chat(
         prompt: Annotated[
@@ -440,7 +451,7 @@ def create_mcp_server(
         model: Annotated[
             str,
             Field(
-                description="Model id, e.g. 'gemini-3.8-flash-high'. Empty uses MCP_AGY_MODEL. List: `agy models`.",
+                description="Model id: 'gemini-4-argon-medium' for long or hard work, 'gemini-3.8-flash-high' for quick tasks. Empty uses MCP_AGY_MODEL. List: `agy models`.",
             ),
         ] = "",
         effort: Annotated[
@@ -502,7 +513,7 @@ def create_mcp_server(
 
     @server.tool(
         name="agy_get_diff",
-        description="Show what changed in a git workspace: staged, unstaged and untracked files, per-file stats, unified diff.\n\nArchitect Guidance:\n- Run it after a task to verify AGY's work before accepting it.\n- A folder that is not a git repo returns status 'not_a_git_repo'.",
+        description="Show what changed in a git workspace: staged, unstaged and untracked files, per-file stats, unified diff.\n\nArchitect Guidance:\n- Run it after a task to verify AGY's work before accepting it.\n- Safe during a running job: workspace_busy=true means you are seeing work in progress.\n- A folder that is not a git repo returns status 'not_a_git_repo'.",
     )
     async def agy_get_diff(
         workspace_path: Annotated[
@@ -540,20 +551,23 @@ def create_mcp_server(
             )
 
         normalized_workspace = str(validated_ws)
-        lock_mgr = get_workspace_lock_manager()
 
-        # Reading a diff cannot change the tree, so it shares: inspecting one repo while an
-        # investigation runs against it is exactly the pairing an architect wants.
-        async with lock_mgr.lock(validated_ws, shared=True):
-            if diff_executor is not None:
-                return await diff_executor(workspace_path=normalized_workspace)
+        # No lock at all. Reading a diff cannot change the tree (the engine runs git with optional
+        # locks off), and a write job holds the workspace for as long as it runs: a reader lock
+        # made this call wait for the job's end, past the client's timeout, on exactly the runs
+        # where seeing the work so far matters most.
+        workspace_busy = get_workspace_lock_manager().is_write_locked(validated_ws)
 
-            diff_engine = GitDiffEngine()
-            return await diff_engine.get_diff(workspace_path=normalized_workspace)
+        if diff_executor is not None:
+            result = await diff_executor(workspace_path=normalized_workspace)
+        else:
+            result = await GitDiffEngine().get_diff(workspace_path=normalized_workspace)
+        result.workspace_busy = workspace_busy
+        return result
 
     @server.tool(
         name="agy_run_tests",
-        description="Run a workspace's tests and return pass/fail counts and failure traces.\n\nArchitect Guidance:\n- Omit test_command to auto-detect the framework (pytest, npm, cargo, go, maven, gradle, dotnet...).\n- Run it after changes to catch regressions.",
+        description="Run a workspace's tests and return pass/fail counts and failure traces.\n\nArchitect Guidance:\n- Omit test_command to auto-detect the framework (pytest, npm, cargo, go, maven, gradle, dotnet...).\n- Run it after changes to catch regressions.\n- status 'busy': another run holds the workspace and nothing was tested. Run it once that job ends.",
     )
     async def agy_run_tests(
         workspace_path: Annotated[
@@ -601,19 +615,31 @@ def create_mcp_server(
         normalized_workspace = str(validated_ws)
         lock_mgr = get_workspace_lock_manager()
 
-        async with lock_mgr.lock(validated_ws):
-            if test_executor is not None:
-                return await test_executor(
+        # Still exclusive, since tests write build output and must not run on half-written code,
+        # but bounded: see TEST_LOCK_WAIT_SECONDS.
+        try:
+            async with lock_mgr.lock(validated_ws, timeout=TEST_LOCK_WAIT_SECONDS):
+                if test_executor is not None:
+                    return await test_executor(
+                        workspace_path=normalized_workspace,
+                        test_command=test_command,
+                        timeout_seconds=timeout_seconds,
+                    )
+
+                runner = MultiEcosystemTestRunner(default_timeout_seconds=timeout_seconds)
+                return await runner.run_tests(
                     workspace_path=normalized_workspace,
                     test_command=test_command,
                     timeout_seconds=timeout_seconds,
                 )
-
-            runner = MultiEcosystemTestRunner(default_timeout_seconds=timeout_seconds)
-            return await runner.run_tests(
-                workspace_path=normalized_workspace,
-                test_command=test_command,
-                timeout_seconds=timeout_seconds,
+        except WorkspaceLockTimeoutError:
+            return TestRunResult(
+                status="busy",
+                summary=TestSummary(),
+                error_details=(
+                    "Another run holds this workspace, so no test was run. Use agy_get_diff to "
+                    "see the work so far, and run the tests once that job ends."
+                ),
             )
 
     def _describe_job(job: JobRecord, include_result: bool = True) -> JobStatusResult:
@@ -685,7 +711,7 @@ def create_mcp_server(
         model: Annotated[
             str,
             Field(
-                description="Model id, e.g. 'gemini-3.8-flash-high'. Empty uses MCP_AGY_MODEL. List: `agy models`.",
+                description="Model id: 'gemini-4-argon-medium' for long or hard work, 'gemini-3.8-flash-high' for quick tasks. Empty uses MCP_AGY_MODEL. List: `agy models`.",
             ),
         ] = "",
         effort: Annotated[
@@ -844,7 +870,7 @@ def create_mcp_server(
 
     @server.tool(
         name="agy_job_status",
-        description="Get one background job's state and, once finished, its full result. To wait on several jobs, use agy_wait.\n\nArchitect Guidance:\n- wait_seconds blocks until the job ends or the deadline; keep it below your client's per-call timeout (Claude Code default: 60s).\n- status 'completed' means the job ran; read result.status for AGY's own outcome and result.modified_files for what changed.\n- 'not_found': unknown or expired id (finished jobs are kept 1h) - re-issue the run.",
+        description="Get one background job's state and, once finished, its full result. To wait on several jobs, use agy_wait.\n\nArchitect Guidance:\n- wait_seconds blocks until the job ends or the deadline; keep it below your client's per-call timeout (Claude Code default: 60s).\n- status 'completed' means the job ran; read result.status for AGY's own outcome and result.modified_files for what changed.\n- 'not_found': unknown or expired id (finished jobs are kept 7 days) - re-issue the run.",
     )
     async def agy_job_status(
         job_id: Annotated[

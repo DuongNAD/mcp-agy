@@ -21,6 +21,7 @@ import dataclasses
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 import uuid
@@ -31,14 +32,33 @@ from mcp_agy.utils.logger import get_logger
 logger = get_logger("mcp_agy.core.jobs")
 
 # Finished jobs are kept so the architect can collect a result it has not asked for yet, and
-# pruned so a long-lived server does not accumulate every run it has ever performed.
-COMPLETED_JOB_TTL_SECONDS = 3600.0
+# pruned so a long-lived server does not accumulate every run it has ever performed. A week, not
+# an hour: a run started in the evening has to still be there when someone looks in the morning.
+COMPLETED_JOB_TTL_SECONDS = 7 * 24 * 3600.0
 MAX_COMPLETED_JOBS = 100
+
+# Every file this module writes. MCP_AGY_JOB_MARKER_DIR can point anywhere, so nothing else in
+# that directory may ever be deleted.
+_RECORD_NAME = re.compile(r"[0-9a-f-]{36}\.(done|result\.json|result\.json\.tmp)")
 
 RUNNING = "running"
 COMPLETED = "completed"
 FAILED = "failed"
 CANCELLED = "cancelled"
+
+
+def _default_state_dir() -> Path:
+    """The per-user directory job records live in by default.
+
+    Not the temp directory: the OS clears that on its own schedule, and on macOS each client can
+    see a different one, so a finished result could vanish before anyone collected it or be
+    invisible to the server restarted to collect it.
+    """
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or "~/AppData/Local"
+    else:
+        base = os.environ.get("XDG_STATE_HOME") or "~/.local/state"
+    return Path(base).expanduser() / "mcp-agy" / "jobs"
 
 
 def _marker_dir() -> Path:
@@ -51,12 +71,31 @@ def _marker_dir() -> Path:
     own directory makes it zero, which is the only number that stays true over time.
     """
     override = os.environ.get("MCP_AGY_JOB_MARKER_DIR")
-    d = Path(override) if override else Path(tempfile.gettempdir()) / "mcp_agy_jobs"
+    d = Path(override) if override else _default_state_dir()
     try:
         d.mkdir(parents=True, exist_ok=True)
     except Exception as exc:
         logger.warning(f"Could not create marker directory {d}: {exc}")
+        if not override:
+            # A locked-down home must not cost the job its completion marker.
+            d = Path(tempfile.gettempdir()) / "mcp_agy_jobs"
+            d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _sweep_expired_records() -> None:
+    """Delete job files past the TTL, whichever server process wrote them.
+
+    `_prune` only sees jobs this process knows about, and the OS does not clean the state
+    directory, so without this the records of earlier processes would stay forever.
+    """
+    cutoff = time.time() - COMPLETED_JOB_TTL_SECONDS
+    try:
+        for path in _marker_dir().iterdir():
+            if _RECORD_NAME.fullmatch(path.name) and path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug(f"Could not sweep expired job records: {exc}")
 
 
 def _serialize_job_result(result: Any) -> tuple[Any, Optional[str]]:
@@ -480,6 +519,8 @@ class JobManager:
         for job in finished[: max(0, excess)]:
             self._jobs.pop(job.job_id, None)
             self._delete_marker(job)
+
+        _sweep_expired_records()
 
     def reset(self) -> None:
         """Drop every job without cancelling. For tests.

@@ -150,6 +150,7 @@ class DiffResult(BaseModel):
     changed_files: list[FileDiffStat] = Field(default_factory=list)
     untracked_files: list[str] = Field(default_factory=list)
     summary: str = ""
+    workspace_busy: bool = False
     error_details: str | None = None
 
 class TestFailure(BaseModel):
@@ -166,7 +167,7 @@ class TestSummary(BaseModel):
     errors: int = 0
 
 class TestRunResult(BaseModel):
-    status: Literal["passed", "failed", "error", "timeout", "no_framework_detected"]
+    status: Literal["passed", "failed", "error", "timeout", "no_framework_detected", "busy"]
     exit_code: int = 0
     framework: str = "custom"
     test_command_executed: str = ""

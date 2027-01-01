@@ -319,6 +319,11 @@ class _WorkspaceRwLock:
         return self._writer or self._readers > 0
 
     @property
+    def write_locked(self) -> bool:
+        """True while a writer holds this workspace."""
+        return self._writer
+
+    @property
     def reader_count(self) -> int:
         return self._readers
 
@@ -340,8 +345,10 @@ class _WorkspaceRwLock:
                 await self._cond.wait_for(lambda: not self._writer and self._readers == 0)
             finally:
                 # Runs on the cancellation path too - a timed-out writer that stayed counted
-                # would block every future reader on this workspace, forever.
+                # would block every future reader on this workspace, forever. Readers queued
+                # behind it are waiting on this count, so they have to be told it dropped.
                 self._writers_waiting -= 1
+                self._cond.notify_all()
             self._writer = True
 
     async def release_write(self) -> None:
@@ -367,6 +374,14 @@ class WorkspaceLockManager:
         except Exception:
             return False
 
+    def is_write_locked(self, workspace_path: str | Path) -> bool:
+        """Check whether a writer currently holds the workspace."""
+        try:
+            lock = self._locks.get(get_workspace_key(workspace_path))
+            return lock is not None and lock.write_locked
+        except Exception:
+            return False
+
     def active_locks_count(self) -> int:
         """Return the count of currently locked workspace mutexes."""
         return sum(1 for lock in self._locks.values() if lock.locked())
@@ -389,7 +404,7 @@ class WorkspaceLockManager:
             workspace_path: Target workspace path to lock.
             timeout: Optional maximum wait time in seconds before raising WorkspaceLockTimeoutError.
             shared: Take a reader lock instead of an exclusive one. Only for operations that
-                cannot modify the workspace - reading a diff, a `mode:"plan"` investigation.
+                cannot modify the workspace, such as a `mode:"plan"` investigation.
                 Several readers proceed together; a writer still excludes them all. Defaults to
                 exclusive, so an operation is serialised unless someone has thought about it.
 

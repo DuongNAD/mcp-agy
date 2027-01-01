@@ -1015,10 +1015,10 @@ def no_framework_workspace(ephemeral_workspace: EphemeralWorkspace) -> Ephemeral
 def isolate_job_markers() -> Generator[Path, None, None]:
     """Send job completion markers to a throwaway directory for the whole run.
 
-    Without this they land in `<tempdir>/mcp_agy_jobs`, the same directory the real server uses
+    Without this they land in the per-user state directory, the same one the real server uses
     on this machine. `JobManager.reset()` deletes the ones it still owns, but a job that
     finishes *after* a reset writes its marker anyway, so a full suite left 317 files behind -
-    down from ~700, still growing by a few hundred every run, in a directory nobody owns.
+    down from ~700, still growing by a few hundred every run, among the user's real job records.
 
     Scoped to the session and autouse so no test has to remember: the override is read inside
     `_marker_dir()` on every job, so it must be in place before the first one starts.

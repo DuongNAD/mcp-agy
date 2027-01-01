@@ -20,7 +20,12 @@ from typing import Any, Dict
 
 import pytest
 
-from mcp_agy.core.jobs import JobManager, get_job_manager, reset_job_manager
+from mcp_agy.core.jobs import (
+    COMPLETED_JOB_TTL_SECONDS,
+    JobManager,
+    get_job_manager,
+    reset_job_manager,
+)
 from mcp_agy.core.models import TaskExecutionResult, TokenUsage
 from mcp_agy.server import create_mcp_server
 from mcp_agy.utils.workspace import WorkspaceLockManager, WorkspaceLockTimeoutError
@@ -846,9 +851,9 @@ class TestJobPersistenceAcrossRestart:
         result_file = done_file.parent / f"{job.job_id}.result.json"
         assert result_file.is_file()
 
-        # Modify the on-disk file to have finished_at 2 hours in the past (> 3600s TTL)
+        # Modify the on-disk file to have finished_at past the TTL
         data = json.loads(result_file.read_text(encoding="utf-8"))
-        data["finished_at"] = time.time() - 7200.0
+        data["finished_at"] = time.time() - COMPLETED_JOB_TTL_SECONDS - 3600.0
         result_file.write_text(json.dumps(data), encoding="utf-8")
 
         # Clear in-memory

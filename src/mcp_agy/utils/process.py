@@ -23,6 +23,11 @@ logger = get_logger("mcp_agy.utils.process")
 # on its last lines. Bounded so a chatty child cannot grow the server's memory without limit.
 STDERR_TAIL_LIMIT_BYTES = 8192
 
+# Longest stdout line read whole. asyncio's default is 64 KiB, and agy puts a run's entire reply on
+# one `result` line: a ~16k token answer raised out of `readline`, the run was killed at the finish
+# line and reported as a failure with an empty response. A million tokens of output is ~5 MB.
+STDOUT_LINE_LIMIT_BYTES = 32 * 1024 * 1024
+
 
 KILL_CHILDREN_ENV = "MCP_AGY_KILL_CHILDREN_ON_EXIT"
 
@@ -149,6 +154,7 @@ class SubprocessOutcome:
     returncode: Optional[int] = None
     stderr_tail: str = ""
     stderr_truncated: bool = False
+    oversized_lines: int = 0
 
 
 async def _drain_stream_tail(stream: asyncio.StreamReader, sink: bytearray) -> bool:
@@ -230,6 +236,7 @@ async def stream_subprocess_lines(
     env: Optional[Dict[str, str]] = None,
     timeout_seconds: float = 600.0,
     outcome: Optional[SubprocessOutcome] = None,
+    line_limit: int = STDOUT_LINE_LIMIT_BYTES,
 ) -> AsyncGenerator[str, None]:
     """Spawns an async subprocess and yields stdout lines in real-time with timeout protection.
 
@@ -243,6 +250,8 @@ async def stream_subprocess_lines(
         outcome: Optional SubprocessOutcome to receive the exit code and stderr tail once
             the stream closes. Stderr is drained either way; this only decides whether the
             caller gets to read it.
+        line_limit: Longest stdout line, in bytes. A longer one is dropped and counted in
+            `outcome`; the stream carries on.
 
     Yields:
         Decoded and stripped stdout lines in real-time.
@@ -259,6 +268,7 @@ async def stream_subprocess_lines(
         stderr=asyncio.subprocess.PIPE,
         cwd=cwd,
         env=env,
+        limit=line_limit,
     )
 
     stderr_sink = bytearray()
@@ -281,7 +291,16 @@ async def stream_subprocess_lines(
                 )
 
             # Wait for next line with remaining timeout
-            line_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+            try:
+                line_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+            except ValueError:
+                # Over the limit: `readline` discarded what it had buffered, and whatever is left
+                # of the line arrives next as a fragment. One unreadable line must not cost the
+                # whole run, so skip it and keep the process alive.
+                logger.warning(f"Dropped a stdout line over {line_limit} bytes (PID {proc.pid})")
+                if outcome is not None:
+                    outcome.oversized_lines += 1
+                continue
             if not line_bytes:
                 # EOF reached
                 break

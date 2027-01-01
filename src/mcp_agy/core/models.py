@@ -367,7 +367,7 @@ class JobListResult(BaseModel):
         default_factory=list,
         description=(
             "Known jobs, newest first, without their results - call agy_job_status to collect "
-            "one. Finished jobs are pruned after an hour"
+            "one. Finished jobs are pruned after 7 days"
         ),
     )
     running_count: int = Field(default=0, ge=0, description="How many jobs are still running")
@@ -513,6 +513,10 @@ class DiffResult(BaseModel):
         default="",
         description="Human-readable summary of repository changes",
     )
+    workspace_busy: bool = Field(
+        default=False,
+        description="True if a write job or test run held the workspace when this was read, so the diff is work in progress and may already have moved on",
+    )
     error_details: Optional[str] = Field(
         default=None,
         description="Detailed error trace or message if status == 'error'",
@@ -583,8 +587,8 @@ class TestRunResult(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    status: Literal["passed", "failed", "error", "timeout", "no_framework_detected"] = Field(
-        description="Overall test suite outcome ('passed', 'failed', 'error', 'timeout', 'no_framework_detected')"
+    status: Literal["passed", "failed", "error", "timeout", "no_framework_detected", "busy"] = Field(
+        description="Overall test suite outcome ('passed', 'failed', 'error', 'timeout', 'no_framework_detected'), or 'busy' if another run holds the workspace and no test was run"
     )
     exit_code: int = Field(
         default=0,

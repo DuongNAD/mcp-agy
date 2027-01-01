@@ -38,7 +38,11 @@ logger = get_logger("mcp_agy.core.cli_backend")
 # renames one or adds another, and it never sees a write that arrives some other way - a shell
 # redirect, `sed -i` inside `run_command`, a patch applied by a tool not listed here. Ground
 # truth comes from `_detect_changed_files` below; this set only makes the common case cheap.
+# Step events and the `init` tool list disagree: agy declares `write_to_file` and
+# `replace_file_content`, then reports the calls as `write_file` and `edit_file`.
 FILE_MODIFICATION_TOOLS: Set[str] = {
+    "write_file",
+    "edit_file",
     "write_to_file",
     "replace_file_content",
     "multi_replace_file_content",
@@ -48,6 +52,12 @@ FILE_MODIFICATION_TOOLS: Set[str] = {
 
 
 MAX_CONCURRENCY_ENV = "MCP_AGY_MAX_CONCURRENCY"
+
+# How long after `--print-timeout` the server waits before killing agy. agy hands back the run's
+# partial output when its own limit fires, but it only starts counting once it is up, measured ~4 s
+# after spawn. A server deadline of the same length therefore always fired first and threw that
+# output away. This is the margin that lets agy stop itself; the kill stays for an agy that hangs.
+AGY_STOP_GRACE_SECONDS = 30.0
 
 # One semaphore per (event loop, limit). A semaphore is bound to the loop that first contends
 # on it, and the test suite builds a fresh loop per case, so a module-level one would raise on
@@ -191,6 +201,15 @@ def _relativize_to_workspace(target: str, workspace_path: str) -> str:
     return normalized
 
 
+def _is_agent_artifact(target: str) -> bool:
+    """True for agy's own notes: plans and task lists under `.../antigravity-cli/brain/<id>/`.
+
+    They are written with the same tools as project files, but they are not workspace changes,
+    and listing one in `modified_files` would claim a read-only plan run edited something.
+    """
+    return "/antigravity-cli/brain/" in target.replace("\\", "/")
+
+
 def find_agy_executable() -> Optional[str]:
     """Locate agy executable binary across environment variables, PATH, and standard directories."""
     # 1. Custom environment variable override
@@ -268,6 +287,16 @@ def _parse_token_usage(u: Any, fallback: Optional[TokenUsage] = None) -> Optiona
         execution_time_ms=_safe_float(u.get("execution_time_ms"), fb.execution_time_ms),
         cost_estimate=_safe_float(u.get("cost_estimate"), fb.cost_estimate),
     )
+
+
+def _add_usage(total: TokenUsage, step: TokenUsage) -> TokenUsage:
+    """Add one step's usage to a running total.
+
+    Step usage is that step's own, and the `result` event carries the run's total. A run killed
+    before its `result` has only the steps, so keeping the latest one reported a long timed-out
+    run as costing whatever its last step cost.
+    """
+    return TokenUsage(**{f: getattr(total, f) + getattr(step, f) for f in TokenUsage.model_fields})
 
 
 class SubprocessCLIBackend(AGYBackend):
@@ -375,7 +404,7 @@ class SubprocessCLIBackend(AGYBackend):
         async for line in _stream_in_slot(
             cmd,
             cwd=valid_cwd,
-            timeout_seconds=float(request.timeout_seconds),
+            timeout_seconds=request.timeout_seconds + AGY_STOP_GRACE_SECONDS,
         ):
             try:
                 event_data = json.loads(line)
@@ -524,7 +553,7 @@ class SubprocessCLIBackend(AGYBackend):
             async for line in _stream_in_slot(
                 cmd,
                 cwd=valid_cwd,
-                timeout_seconds=float(request.timeout_seconds),
+                timeout_seconds=request.timeout_seconds + AGY_STOP_GRACE_SECONDS,
                 outcome=outcome,
             ):
                 try:
@@ -557,8 +586,13 @@ class SubprocessCLIBackend(AGYBackend):
                             # Track file modifications
                             if tool_name in FILE_MODIFICATION_TOOLS:
                                 params = _safe_dict(tool_info.get("parameters"))
-                                target = params.get("TargetFile") or params.get("file_path") or params.get("path")
-                                if target and isinstance(target, str):
+                                target = (
+                                    params.get("TargetFile")
+                                    or params.get("Path")
+                                    or params.get("file_path")
+                                    or params.get("path")
+                                )
+                                if target and isinstance(target, str) and not _is_agent_artifact(target):
                                     modified_files.add(
                                         _relativize_to_workspace(target, request.workspace_path)
                                     )
@@ -608,9 +642,9 @@ class SubprocessCLIBackend(AGYBackend):
                                 final_response_chunks.append(str(raw_delta))
 
                         if "usage" in step and state == "DONE":
-                            parsed_u = _parse_token_usage(step.get("usage"), fallback=tokens_used)
+                            parsed_u = _parse_token_usage(step.get("usage"))
                             if parsed_u:
-                                tokens_used = parsed_u
+                                tokens_used = _add_usage(tokens_used, parsed_u)
 
                     elif event_type == "result":
                         res = _safe_dict(event_data.get("result"))
@@ -628,7 +662,23 @@ class SubprocessCLIBackend(AGYBackend):
                                 str(res.get("error") or "").strip()
                                 or f"agy CLI reported status {raw_status} without an error message."
                             )
-                        if "response" in res and res["response"] is not None:
+
+                        # Only present when the turn ended early, and the only sign of it: a run
+                        # cut off by --print-timeout reports status SUCCESS and exits 0, so going
+                        # by status alone would hand back half-done work as finished.
+                        finished_reason = str(res.get("finished_reason") or "").strip()
+                        if finished_reason == "print_timeout":
+                            status = "timeout"
+                            error_details = (
+                                f"AGY reached its {request.timeout_seconds}s limit with the turn "
+                                "unfinished, so the response is partial."
+                            )
+                        elif finished_reason and status == "success":
+                            status = "error"
+                            error_details = f"agy ended the turn early: {finished_reason}."
+
+                        # Empty on a cut-off run; what already streamed must survive that.
+                        if res.get("response") not in (None, ""):
                             final_response_chunks = [str(res["response"])]
                         if "usage" in res:
                             parsed_u = _parse_token_usage(res.get("usage"), fallback=tokens_used)
@@ -702,6 +752,8 @@ class SubprocessCLIBackend(AGYBackend):
                 evidence.append(f"agy exited with code {outcome.returncode}")
             elif not saw_result_event:
                 evidence.append("agy produced no result event")
+            if outcome.oversized_lines:
+                evidence.append(f"{outcome.oversized_lines} output line(s) too long to read")
             if evidence:
                 status = "error"
                 error_details = "AGY returned an empty response. " + " | ".join(evidence)

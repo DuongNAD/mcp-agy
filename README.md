@@ -370,7 +370,7 @@ Claude Desktop interacts with MCP servers via local stdio processes.
         "MCP_AGY_BACKEND": "cli",
         "MCP_AGY_AUTO_FALLBACK": "0",
         "MCP_AGY_LOG_LEVEL": "INFO",
-        "MCP_AGY_MODEL": "gemini-3.8-flash-high",
+        "MCP_AGY_MODEL": "gemini-4-argon-medium",
         "AGY_BIN_PATH": "C:\\Users\\<you>\\AppData\\Local\\agy\\bin\\agy.EXE"
       }
     }
@@ -406,7 +406,7 @@ Cursor supports project-level MCP server definitions in `.cursor/mcp.json`.
         "MCP_AGY_BACKEND": "cli",
         "MCP_AGY_AUTO_FALLBACK": "0",
         "MCP_AGY_LOG_LEVEL": "INFO",
-        "MCP_AGY_MODEL": "gemini-3.8-flash-high",
+        "MCP_AGY_MODEL": "gemini-4-argon-medium",
         "AGY_BIN_PATH": "C:\\Users\\<you>\\AppData\\Local\\agy\\bin\\agy.EXE"
       }
     }
@@ -443,7 +443,7 @@ Cline allows automated autonomous agent workflows with configurable auto-approva
         "MCP_AGY_BACKEND": "cli",
         "MCP_AGY_AUTO_FALLBACK": "0",
         "MCP_AGY_LOG_LEVEL": "INFO",
-        "MCP_AGY_MODEL": "gemini-3.8-flash-high",
+        "MCP_AGY_MODEL": "gemini-4-argon-medium",
         "AGY_BIN_PATH": "C:\\Users\\<you>\\AppData\\Local\\agy\\bin\\agy.EXE"
       },
       "disabled": false,
@@ -483,7 +483,7 @@ Roo Code allows specialized custom modes (Architect, Code, Test) delegating to A
         "MCP_AGY_BACKEND": "cli",
         "MCP_AGY_AUTO_FALLBACK": "0",
         "MCP_AGY_LOG_LEVEL": "INFO",
-        "MCP_AGY_MODEL": "gemini-3.8-flash-high",
+        "MCP_AGY_MODEL": "gemini-4-argon-medium",
         "AGY_BIN_PATH": "C:\\Users\\<you>\\AppData\\Local\\agy\\bin\\agy.EXE"
       },
       "disabled": false,
@@ -516,7 +516,7 @@ Claude Code reads `.mcp.json` from the project root (see `configs/claude_code_mc
         "MCP_AGY_BACKEND": "cli",
         "MCP_AGY_AUTO_FALLBACK": "false",
         "MCP_AGY_LOG_LEVEL": "INFO",
-        "MCP_AGY_MODEL": "gemini-3.8-flash-high"
+        "MCP_AGY_MODEL": "gemini-4-argon-medium"
       },
       "timeout": 1800000
     }
@@ -960,7 +960,7 @@ Where an equivalent CLI flag exists, the **explicit flag wins**; the environment
 | `MCP_AGY_AUTO_FALLBACK` | `1`, `true`, `yes`, `on` / `0`, `false`, `no`, `off` | `false` | Falls back to the simulated mock engine when a real backend is unavailable or errors. **Off by default on purpose** — with it on, a failed run returns a fabricated `status="success"`. |
 | `AGY_BIN_PATH` | File path string | `None` (searches PATH) | Absolute path to the `agy` binary. Checked before `MCP_AGY_CLI_PATH` and before the PATH search — set this when the client launches the server without a usable `PATH`. |
 | `MCP_AGY_CLI_PATH` | File path string | `None` (searches PATH) | Alternate spelling of `AGY_BIN_PATH`, checked second. |
-| `MCP_AGY_MODEL` | Model ID string | `None` (agy CLI default) | Default model for both CLI and SDK backends, e.g. `gemini-3.8-flash-high`. Run `agy models` for valid ids. A per-call `model` argument overrides it. |
+| `MCP_AGY_MODEL` | Model ID string | `None` (agy CLI default) | Default model for both CLI and SDK backends, e.g. `gemini-4-argon-medium`. Run `agy models` for valid ids. A per-call `model` argument overrides it. |
 | `MCP_AGY_DEFAULT_MODEL` | Model ID string | `None` | Accepted alias for `MCP_AGY_MODEL`, which takes precedence when both are set. |
 | `MCP_AGY_EFFORT` | `low`, `medium`, `high` | `None` (agy CLI default) | Default reasoning effort. A per-call `effort` argument overrides it. |
 | `MCP_AGY_MAX_CONCURRENCY` | Positive integer | `0` (no limit) | Most `agy` processes allowed to run at once; extra background jobs wait inside the server and `timeout_seconds` counts only the run, not the wait. Each `agy` run loads every MCP server in your Antigravity config - measured ~730 MB and ~18 child processes per run on one machine (20 at once: ~14.6 GB; capped at 5: ~2.3 GB). Blank, non-numeric and non-positive values mean no limit. |
@@ -968,7 +968,7 @@ Where an equivalent CLI flag exists, the **explicit flag wins**; the environment
 | `MCP_AGY_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR` | `INFO` | Logging verbosity directed strictly to `sys.stderr`. Case-insensitive; an unrecognized value logs a warning and falls back to `INFO` rather than refusing to boot. |
 | `MCP_AGY_DEBUG` | `1`, `true`, `yes`, `on` / `0`, `false`, `no`, `off` | `false` | Enables debug mode and raises logging to `DEBUG`. An explicit `MCP_AGY_LOG_LEVEL` still wins over the level this implies. |
 | `MCP_AGY_TOOLKIT_PATH` | Directory path string | `None` (integration off) | Checkout of the [AI Deep Reasoning Toolkit](https://github.com/DuongNAD/ai-deep-reasoning-toolkit). When set, `rigor` on `agy_execute_task` / `agy_start_task` becomes live and results carry a `reasoning` profile. A path without a `GEMINI.md` in it logs a warning and stays off. See [§6](#-6-deep-reasoning-toolkit-integration). |
-| `MCP_AGY_JOB_MARKER_DIR` | Directory path string | System temp dir | Where background-job `.done` markers and persisted results are written. Redirect it to keep one machine's job records isolated (the test suite does). |
+| `MCP_AGY_JOB_MARKER_DIR` | Directory path string | `$XDG_STATE_HOME/mcp-agy/jobs` (else `~/.local/state/mcp-agy/jobs`; `%LOCALAPPDATA%\mcp-agy\jobs` on Windows) | Where background-job `.done` markers and persisted results are written. Falls back to the system temp dir if the default cannot be created. Redirect it to keep one machine's job records isolated (the test suite does). |
 | `MCP_AGY_CHANNEL` | `0`, `false`, `no`, `off` to disable | on | Declares Claude Code's `claude/channel` capability and announces each finished job nobody has collected within ~2 s. Clients without channels ignore it. See [Knowing when a subagent is back](#knowing-when-a-subagent-is-back). |
 
 ---
@@ -981,6 +981,14 @@ Where an equivalent CLI flag exists, the **explicit flag wins**; the environment
 - **Keep replies short.** Every collected result lands in the architect's context. The server already asks each task to keep its reply brief and end in a REPORT block; verify with `agy_get_diff` / `agy_run_tests` rather than the reply.
 - **`/teamwork-preview` as the prompt.** A prompt that starts with AGY's `/teamwork-preview` command makes one `agy` process run a team of subagents. Measured once on four small independent utilities: 1 process / ~1.1 GB / 313 s, against 4 plain jobs at 4 processes / ~3.2 GB / 190 s. Prefer it for one large project; prefer plain jobs when latency matters or the tasks are unrelated.
 - **Slim the worker.** Disable the Antigravity MCP servers a worker does not need (`agy mcp disable <name>`) - above all `mcp-agy` itself, so a worker cannot start workers of its own. This edits your global Antigravity config.
+
+### Long tasks
+
+- **Choose the model per task.** Use `gemini-4-argon-medium` for long or hard work, and `gemini-3.8-flash-high` for quick tasks and large fan-outs. The shipped configs default to Argon; pass `model` to override it for one call. Argon is slower: on one prompt at `-low` it took 57 s against Flash's 13 s, 51 s of that with no output at all. Its effort is part of the model id (`-low`, `-medium`, `-high`), so leave `effort` empty; `xhigh` and `max` do not exist on it.
+- **Set `timeout_seconds` to fit** (up to 3600). AGY is given that limit and stops itself when it is reached; the server only kills a run that is still going 30 s later. Either way the result is `status: "timeout"`, with the partial response, what was written to disk, and a `conversation_id`.
+- **Look while it runs.** `agy_get_diff` answers during a write job, with `workspace_busy: true` to say the diff is work in progress. `agy_run_tests` waits 5 s for the workspace, then answers `status: "busy"` without running anything, because tests against half-written code prove nothing.
+- **Results wait for you.** A finished job is kept for 7 days in the directory `MCP_AGY_JOB_MARKER_DIR` names, and survives a server restart. A job still running when the server stops does not.
+- **Watch your quota.** Long runs use your Antigravity plan's 5-hour and weekly limits. `agy -p /usage` shows what is left.
 
 ## 🧪 10. Development, Testing & Verification
 
